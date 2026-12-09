@@ -1,0 +1,9 @@
+﻿*
+!package*.json
+!index.html
+!tsconfig.json
+!requirements.txt
+!app.py
+!story.py
+!src
+!src/**
