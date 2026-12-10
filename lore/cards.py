@@ -4,14 +4,38 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+import functools
 import json
 import re
 import struct
 from typing import Any
 import zlib
 
+import regex
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_CARD_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
+MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB cap for any single inflated PNG text chunk
+
+MAX_NAME_CHARS = 200
+MAX_DESCRIPTION_CHARS = 32_000
+MAX_PERSONALITY_CHARS = 16_000
+MAX_SCENARIO_CHARS = 16_000
+MAX_GREETING_CHARS = 16_000
+MAX_ALTERNATE_GREETINGS = 50
+MAX_MES_EXAMPLE_CHARS = 32_000
+MAX_SYSTEM_PROMPT_CHARS = 16_000
+MAX_POST_HISTORY_CHARS = 16_000
+MAX_CREATOR_CHARS = 200
+MAX_CREATOR_NOTES_CHARS = 32_000
+MAX_CHARACTER_VERSION_CHARS = 200
+MAX_TAGS = 100
+MAX_TAG_CHARS = 100
+MAX_LOREBOOK_ENTRIES = 500
+MAX_LOREBOOK_CONTENT_CHARS = 8_000
+MAX_LOREBOOK_KEYS = 50
+
+REGEX_TIMEOUT_SECONDS = 0.1  # per-key budget for use_regex lorebook matching
 
 _USER_MACRO = re.compile(r"\{\{user\}\}", re.IGNORECASE)
 _CHAR_MACRO = re.compile(r"\{\{char\}\}", re.IGNORECASE)
@@ -106,6 +130,27 @@ def _decode_base64_json(encoded: str, chunk_name: str) -> dict[str, Any]:
     return payload
 
 
+def _bounded_decompress(data: bytes, *, keyword: str, chunk_name: str) -> bytes:
+    """Inflate a PNG text chunk with a hard output cap (defends against zlib bombs)."""
+    decompressor = zlib.decompressobj()
+    try:
+        inflated = decompressor.decompress(data, MAX_DECOMPRESSED_BYTES)
+    except zlib.error as error:
+        raise CardImportError(
+            f"Повреждённая карточка PNG: ошибка распаковки блока «{chunk_name}» «{keyword}»."
+        ) from error
+    if decompressor.unconsumed_tail or not decompressor.eof:
+        if decompressor.unconsumed_tail or len(inflated) >= MAX_DECOMPRESSED_BYTES:
+            raise CardImportError(
+                f"Повреждённая карточка PNG: блок «{chunk_name}» «{keyword}» "
+                f"превышает лимит распаковки 8 МБ."
+            )
+        raise CardImportError(
+            f"Повреждённая карточка PNG: ошибка распаковки блока «{chunk_name}» «{keyword}»."
+        )
+    return inflated
+
+
 def _parse_text_chunk(chunk_type: bytes, chunk_data: bytes) -> tuple[str, str] | None:
     if chunk_type == b"tEXt":
         sep = chunk_data.find(b"\x00")
@@ -125,12 +170,9 @@ def _parse_text_chunk(chunk_type: bytes, chunk_data: bytes) -> tuple[str, str] |
             raise CardImportError(
                 f"Повреждённая карточка PNG: неподдерживаемый метод сжатия в блоке «{keyword}»."
             )
-        try:
-            decompressed = zlib.decompress(chunk_data[sep + 2 :])
-        except zlib.error as error:
-            raise CardImportError(
-                f"Повреждённая карточка PNG: ошибка распаковки блока «{keyword}»."
-            ) from error
+        decompressed = _bounded_decompress(
+            chunk_data[sep + 2 :], keyword=keyword, chunk_name="zTXt"
+        )
         return keyword, decompressed.decode("latin-1", errors="replace")
 
     if chunk_type == b"iTXt":
@@ -154,12 +196,7 @@ def _parse_text_chunk(chunk_type: bytes, chunk_data: bytes) -> tuple[str, str] |
                 raise CardImportError(
                     f"Повреждённая карточка PNG: неподдерживаемый метод сжатия iTXt в блоке «{keyword}»."
                 )
-            try:
-                raw_text = zlib.decompress(raw_text)
-            except zlib.error as error:
-                raise CardImportError(
-                    f"Повреждённая карточка PNG: ошибка распаковки iTXt блока «{keyword}»."
-                ) from error
+            raw_text = _bounded_decompress(raw_text, keyword=keyword, chunk_name="iTXt")
         return keyword, raw_text.decode("utf-8", errors="replace")
 
     return None
@@ -247,6 +284,15 @@ def _expect_str_list(data: dict[str, Any], key: str) -> list[str]:
     return list(value)
 
 
+def _check_length(value: str, *, field: str, limit: int) -> str:
+    if len(value) > limit:
+        raise CardImportError(
+            f"Слишком длинное поле «{field}»: {len(value)} символов, "
+            f"допустимый максимум — {limit}."
+        )
+    return value
+
+
 def _validate_character_book(book: Any) -> dict[str, Any] | None:
     if book is None:
         return None
@@ -262,6 +308,27 @@ def _validate_character_book(book: Any) -> dict[str, Any] | None:
             raise CardImportError(
                 "Некорректный формат карточки: «character_book.entries» должен быть списком объектов."
             )
+        if len(entries) > MAX_LOREBOOK_ENTRIES:
+            raise CardImportError(
+                f"Слишком много записей лорбука: {len(entries)}, "
+                f"допустимый максимум — {MAX_LOREBOOK_ENTRIES}."
+            )
+        for entry_idx, entry in enumerate(entries):
+            content = entry.get("content")
+            if isinstance(content, str) and len(content) > MAX_LOREBOOK_CONTENT_CHARS:
+                raise CardImportError(
+                    f"Слишком длинное содержимое записи лорбука №{entry_idx + 1}: "
+                    f"{len(content)} символов, допустимый максимум — "
+                    f"{MAX_LOREBOOK_CONTENT_CHARS}."
+                )
+            for keys_field in ("keys", "secondary_keys"):
+                keys = entry.get(keys_field)
+                if isinstance(keys, list) and len(keys) > MAX_LOREBOOK_KEYS:
+                    raise CardImportError(
+                        f"Слишком много ключей в записи лорбука №{entry_idx + 1} "
+                        f"(поле «{keys_field}»): {len(keys)}, допустимый максимум — "
+                        f"{MAX_LOREBOOK_KEYS}."
+                    )
     return book
 
 
@@ -297,26 +364,99 @@ def parse_card_dict(
         raise CardImportError(
             "Повреждённая карточка: отсутствует имя персонажа (data.name)."
         )
+    _check_length(name, field="data.name", limit=MAX_NAME_CHARS)
+
+    description = _check_length(
+        _expect_str(data, "description"),
+        field="data.description",
+        limit=MAX_DESCRIPTION_CHARS,
+    )
+    first_mes = _check_length(
+        _expect_str(data, "first_mes"),
+        field="data.first_mes",
+        limit=MAX_GREETING_CHARS,
+    )
+    alternate_greetings = _expect_str_list(data, "alternate_greetings")
+    if len(alternate_greetings) > MAX_ALTERNATE_GREETINGS:
+        raise CardImportError(
+            f"Слишком много приветствий в «data.alternate_greetings»: "
+            f"{len(alternate_greetings)}, допустимый максимум — {MAX_ALTERNATE_GREETINGS}."
+        )
+    for index, greeting in enumerate(alternate_greetings):
+        _check_length(
+            greeting,
+            field=f"data.alternate_greetings[{index}]",
+            limit=MAX_GREETING_CHARS,
+        )
 
     character_book = _validate_character_book(data.get("character_book"))
+
+    personality = _check_length(
+        _expect_str(data, "personality"),
+        field="data.personality",
+        limit=MAX_PERSONALITY_CHARS,
+    )
+    scenario = _check_length(
+        _expect_str(data, "scenario"),
+        field="data.scenario",
+        limit=MAX_SCENARIO_CHARS,
+    )
+    mes_example = _check_length(
+        _expect_str(data, "mes_example"),
+        field="data.mes_example",
+        limit=MAX_MES_EXAMPLE_CHARS,
+    )
+    system_prompt = _check_length(
+        _expect_str(data, "system_prompt"),
+        field="data.system_prompt",
+        limit=MAX_SYSTEM_PROMPT_CHARS,
+    )
+    post_history_instructions = _check_length(
+        _expect_str(data, "post_history_instructions"),
+        field="data.post_history_instructions",
+        limit=MAX_POST_HISTORY_CHARS,
+    )
+    tags = _expect_str_list(data, "tags")
+    if len(tags) > MAX_TAGS:
+        raise CardImportError(
+            f"Слишком много тегов в «data.tags»: "
+            f"{len(tags)}, допустимый максимум — {MAX_TAGS}."
+        )
+    for index, tag in enumerate(tags):
+        _check_length(tag, field=f"data.tags[{index}]", limit=MAX_TAG_CHARS)
+    creator = _check_length(
+        _expect_str(data, "creator"),
+        field="data.creator",
+        limit=MAX_CREATOR_CHARS,
+    )
+    creator_notes = _check_length(
+        _expect_str(data, "creator_notes"),
+        field="data.creator_notes",
+        limit=MAX_CREATOR_NOTES_CHARS,
+    )
+    character_version = _check_length(
+        _expect_str(data, "character_version"),
+        field="data.character_version",
+        limit=MAX_CHARACTER_VERSION_CHARS,
+    )
 
     return ParsedCard(
         spec=spec,
         spec_version=spec_version.strip() or ("3.0" if spec == "chara_card_v3" else "2.0"),
         name=name,
-        description=_expect_str(data, "description"),
-        personality=_expect_str(data, "personality"),
-        scenario=_expect_str(data, "scenario"),
-        first_mes=_expect_str(data, "first_mes"),
-        alternate_greetings=_expect_str_list(data, "alternate_greetings"),
-        mes_example=_expect_str(data, "mes_example"),
-        system_prompt=_expect_str(data, "system_prompt"),
-        post_history_instructions=_expect_str(data, "post_history_instructions"),
+        description=description,
+        personality=personality,
+        scenario=scenario,
+        first_mes=first_mes,
+        alternate_greetings=alternate_greetings,
+        mes_example=mes_example,
+        system_prompt=system_prompt,
+        post_history_instructions=post_history_instructions,
         character_book=character_book,
-        tags=_expect_str_list(data, "tags"),
-        creator=_expect_str(data, "creator"),
-        creator_notes=_expect_str(data, "creator_notes"),
-        character_version=_expect_str(data, "character_version"),
+        tags=tags,
+        creator=creator,
+        creator_notes=creator_notes,
+        character_version=character_version,
         raw_data=payload,
         portrait=portrait,
     )
@@ -401,14 +541,25 @@ def build_png_with_chunks(
     return bytes(out)
 
 
+@functools.lru_cache(maxsize=256)
+def _compile_bounded_pattern(pattern: str, case_sensitive: bool) -> Any:
+    """Compile (and cache) a lorebook key via the `regex` module, bounded by a timeout at search time."""
+    flags = 0 if case_sensitive else regex.IGNORECASE
+    return regex.compile(pattern, flags)
+
+
 def _match_key(text: str, key: str, *, case_sensitive: bool, use_regex: bool) -> bool:
     if not key:
         return False
     if use_regex:
-        flags = 0 if case_sensitive else re.IGNORECASE
         try:
-            return re.search(key, text, flags) is not None
-        except re.error:
+            compiled = _compile_bounded_pattern(key, case_sensitive)
+        except (regex.error, ValueError, OverflowError, RecursionError):
+            return False
+        try:
+            return compiled.search(text, timeout=REGEX_TIMEOUT_SECONDS) is not None
+        except (TimeoutError, regex.error, RecursionError):
+            # Catastrophic backtracking or a broken pattern must not break the whole card/turn.
             return False
     if case_sensitive:
         return key in text
