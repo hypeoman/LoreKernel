@@ -4,6 +4,7 @@
 !tsconfig.json
 !requirements.txt
 !app.py
-!story.py
+!lore
+!lore/**
 !src
 !src/**

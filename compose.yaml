@@ -4,19 +4,26 @@
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      DATABASE_URL: postgresql+psycopg://lore:lore@db/lore
+      DATABASE_URL: postgresql+psycopg://lore:${DB_PASSWORD:-lore}@db/lore
       LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-150}
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/games', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
   db:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: lore
       POSTGRES_DB: lore
-      POSTGRES_PASSWORD: lore
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-lore}
     volumes:
       - world:/var/lib/postgresql/data
     healthcheck:
