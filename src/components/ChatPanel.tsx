@@ -6,6 +6,7 @@ import {
   IconChevronRight,
   IconClock,
   IconClose,
+  IconItems,
   IconPin,
   IconRefresh,
   IconSearch,
@@ -16,6 +17,22 @@ import {
   IconWarning,
 } from "./Icons";
 import { Message } from "./Message";
+
+function ItemNotices({ notices }: { notices: string[] }) {
+  return (
+    <div className="st-item-notices">
+      <small>Пропущенные предметы</small>
+      <ul className="st-item-notices-list" aria-label="Пропущенные предметы">
+        {notices.map((notice, index) => (
+          <li key={index}>
+            <IconItems size={14} />
+            <span>{notice}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 export function ChatPanel({
   scene,
@@ -182,6 +199,11 @@ export function ChatPanel({
                       </button>
                     )}
                   </>}
+                  footer={
+                    t.action.notices?.length ? (
+                      <ItemNotices notices={t.action.notices} />
+                    ) : undefined
+                  }
                 >
                   {t.answer}
                 </Message>
@@ -319,6 +341,9 @@ export function ChatPanel({
                     </li>
                   ))}
                 </ul>
+              )}
+              {variant.notices && variant.notices.length > 0 && (
+                <ItemNotices notices={variant.notices} />
               )}
             </div>
           ) : (

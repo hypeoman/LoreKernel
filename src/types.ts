@@ -108,6 +108,8 @@ export type Draft = {
   answer: string;
   minutes: number;
   warnings: string[];
+  /** Skipped inventory items reported by the engine; informational only. */
+  notices?: string[];
   blocked: boolean;
   tokens: number;
   estimated_tokens: boolean;
@@ -126,7 +128,7 @@ export type Turn = {
   pending_edit: boolean;
   message: string;
   answer: string;
-  action: { kind: string };
+  action: { kind: string; warnings?: string[]; notices?: string[] };
   model?: string | null;
 };
 export type RepairMode = "show" | "limited" | "until";

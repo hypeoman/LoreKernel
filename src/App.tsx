@@ -11,6 +11,7 @@ import {
   loadAuthorState,
   panels,
   providerOptions,
+  readCachedOpenRouterModels,
   readConnection,
   readGeneration,
   removeFromCast,
@@ -140,8 +141,11 @@ export function App() {
   );
   const [generation, setGeneration] = useState(readGeneration);
   const [connection, setConnection] = useState(readConnection);
-  const [openRouterModels, setOpenRouterModels] = useState<CatalogModel[] | null>(null);
+  const [openRouterModels, setOpenRouterModels] = useState<CatalogModel[] | null>(
+    () => readCachedOpenRouterModels(),
+  );
   const [catalogError, setCatalogError] = useState(false);
+  const [catalogFromCache, setCatalogFromCache] = useState(false);
   const [importedCards, setImportedCards] = useState<ImportedCard[]>([]);
   const [playerCards, setPlayerCards] = useState<PlayerCard[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
@@ -185,10 +189,14 @@ export function App() {
 
   async function loadOpenRouterModels() {
     setCatalogError(false);
+    setCatalogFromCache(false);
     try {
       setOpenRouterModels(await fetchOpenRouterModels());
     } catch {
+      const cached = readCachedOpenRouterModels();
+      setOpenRouterModels(cached);
       setCatalogError(true);
+      setCatalogFromCache(!!cached?.length);
     }
   }
 
@@ -226,6 +234,16 @@ export function App() {
 
   async function reloadImportedCards() {
     setImportedCards(await listImportedCards());
+  }
+
+  // Knowledge and relationship edits bump the scene version on the server.
+  // Merging only the returned lists would leave `scene.version` stale and the
+  // next draft would be rejected with 409, so the whole scene is reloaded.
+  async function refreshScene(id: string) {
+    const next = await api<Scene>("/" + id);
+    // Guard against a stale response landing after the user switched games:
+    // only merge the reload if the currently open scene is still the same one.
+    setScene(current => (current && current.id === id ? next : current));
   }
 
   async function reloadPlayerCards() {
@@ -296,13 +314,15 @@ export function App() {
         ? { scene_action: true }
         : { review: true, replaces };
     const path = "/" + scene.id;
-    const body = { version: scene.version, message, generation, connection: providerOptions(connection),
+    let activeVersion = scene.version;
+    const body = { message, generation, connection: providerOptions(connection),
       reconcile: delegateEdits ? "model" : "ask", ...options };
 
     async function submit<T>(endpoint: string, repair?: string) {
-      const key = JSON.stringify([path, endpoint, body, repair]);
+      const requestBody = { ...body, version: activeVersion };
+      const key = JSON.stringify([path, endpoint, requestBody, repair]);
       if (request.current?.key !== key) request.current = { id: crypto.randomUUID(), key };
-      const result = await api<T>(path + endpoint, { ...body, id: request.current.id, repair });
+      const result = await api<T>(path + endpoint, { ...requestBody, id: request.current.id, repair });
       request.current = null;
       return result;
     }
@@ -325,12 +345,18 @@ export function App() {
       let next: Draft | undefined;
       try {
         next = await submit<Draft>("/draft", fix?.id);
-        if (scene.history.some(t => t.pending_edit)) setScene(await api<Scene>(path));
+        if (scene.history.some(t => t.pending_edit)) {
+          const reloaded = await api<Scene>(path);
+          activeVersion = reloaded.version;
+          setScene(reloaded);
+        }
         for (let attempt = 0; ; attempt++) {
           tally.attempts += next.calls;
           tally.tokens += next.tokens;
           tally.estimated ||= next.estimated_tokens;
           setUsage({ ...tally });
+          // Auto-repair reacts to contradictions only; item-skip notices are
+          // informational and must never trigger another model call.
           if (
             !next.warnings.length ||
             stop.current ||
@@ -708,21 +734,14 @@ export function App() {
                   }}
                   onAddKnowledge={fact =>
                     run(async () => {
-                      const knowledge = await addKnowledge(scene.id, {
-                        character: "player",
-                        fact,
-                      });
-                      setScene(current =>
-                        current?.id === scene.id ? { ...current, knowledge } : current,
-                      );
+                      await addKnowledge(scene.id, { character: "player", fact });
+                      await refreshScene(scene.id);
                     })
                   }
                   onDeleteKnowledge={async kid => {
                     await run(async () => {
-                      const knowledge = await deleteKnowledge(scene.id, kid);
-                      setScene(current =>
-                        current?.id === scene.id ? { ...current, knowledge } : current,
-                      );
+                      await deleteKnowledge(scene.id, kid);
+                      await refreshScene(scene.id);
                     });
                   }}
                   onReloadImportedCards={reloadImportedCards}
@@ -743,13 +762,8 @@ export function App() {
                   busy={busy}
                   save={edit =>
                     run(async () => {
-                      const relationships = await api<Relationship[]>(
-                        "/" + scene.id + "/relationships",
-                        edit,
-                      );
-                      setScene(current =>
-                        current?.id === scene.id ? { ...current, relationships } : current,
-                      );
+                      await api<Relationship[]>("/" + scene.id + "/relationships", edit);
+                      await refreshScene(scene.id);
                     })
                   }
                 />
@@ -773,18 +787,14 @@ export function App() {
                   }
                   onAddKnowledge={(character, fact) =>
                     run(async () => {
-                      const knowledge = await addKnowledge(scene.id, { character, fact });
-                      setScene(current =>
-                        current?.id === scene.id ? { ...current, knowledge } : current,
-                      );
+                      await addKnowledge(scene.id, { character, fact });
+                      await refreshScene(scene.id);
                     })
                   }
                   onDeleteKnowledge={async kid => {
                     await run(async () => {
-                      const knowledge = await deleteKnowledge(scene.id, kid);
-                      setScene(current =>
-                        current?.id === scene.id ? { ...current, knowledge } : current,
-                      );
+                      await deleteKnowledge(scene.id, kid);
+                      await refreshScene(scene.id);
                     });
                   }}
                   onEditCard={person => setCard(person)}
@@ -917,13 +927,17 @@ export function App() {
           existingNames={games.map(g => g.name)}
           onReloadCards={reloadImportedCards}
           onClose={() => setCreateOpen(false)}
-          onCreate={(payload: CreateGamePayload) => {
-            setPanel("chat");
+          onCreate={async (payload: CreateGamePayload) => {
+            // The game is created first: a failed POST stays inside the dialog
+            // with the entered data intact. Once the game exists the dialog
+            // closes, so a follow-up load error is reported outside the dialog
+            // and never invites a duplicate create.
+            const created = await api<Game>("", payload);
             void run(async () => {
-              const game = await api<Game>("", payload);
               setGames(await api<Game[]>(""));
-              await load(game.id);
+              await load(created.id);
             });
+            return true;
           }}
         />
       )}
@@ -978,6 +992,7 @@ export function App() {
           connection={connection}
           openRouterModels={openRouterModels}
           catalogError={catalogError}
+          catalogFromCache={catalogFromCache}
           onReloadModels={() => void loadOpenRouterModels()}
           onApply={(nextGeneration, nextConnection) => {
             setGeneration(nextGeneration);

@@ -55,6 +55,15 @@ export function CharactersPanel({
   const [localError, setLocalError] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
+  function findDuplicateName(name: string): string | null {
+    const normalized = name.trim().toLocaleLowerCase();
+    if (!normalized) return null;
+    const people = [...scene.cards.map(card => card.name), ...Object.keys(scene.cast)];
+    return (
+      people.find(candidate => candidate.trim().toLocaleLowerCase() === normalized) ?? null
+    );
+  }
+
   async function handleFileUpload(file: File | undefined) {
     if (!file) return;
     setImporting(true);
@@ -81,16 +90,32 @@ export function CharactersPanel({
         setLocalError("Сначала импортируйте карточку SillyTavern (PNG или JSON).");
         return;
       }
+      const importedName = importedCards.find(card => card.id === chosen)?.name ?? "";
+      const duplicate = findDuplicateName(importedName);
+      if (
+        duplicate &&
+        !window.confirm(`Персонаж с именем «${duplicate}» уже есть. Добавить ещё одного?`)
+      ) {
+        return;
+      }
       const ok = await onAddToCast({ card_id: chosen, location: npcLocation || scene.place_id });
       if (ok) setAddingNpc(false);
       return;
     }
-    if (!manualName.trim()) {
+    const name = manualName.trim();
+    if (!name) {
       setLocalError("Укажите имя персонажа.");
       return;
     }
+    const duplicate = findDuplicateName(name);
+    if (
+      duplicate &&
+      !window.confirm(`Персонаж с именем «${duplicate}» уже есть. Добавить ещё одного?`)
+    ) {
+      return;
+    }
     const ok = await onAddToCast({
-      name: manualName.trim(),
+      name,
       description: manualDesc.trim(),
       voice: manualVoice.trim(),
       location: npcLocation || scene.place_id,

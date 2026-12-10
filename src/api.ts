@@ -21,8 +21,13 @@ export const panels: Record<Panel, string> = {
   author: "Автор",
 };
 
+export const DEFAULT_MAX_TOKENS = 1100;
+export const MIN_MAX_TOKENS = 32;
+export const MAX_MAX_TOKENS = 8192;
+
 export const defaults: Generation = {
-  model: null, temperature: null, max_tokens: 350, npc_mode: "selective", output: "plain",
+  model: null, temperature: null, max_tokens: DEFAULT_MAX_TOKENS,
+  npc_mode: "selective", output: "plain",
 };
 export const endpoints = {
   openrouter: "https://openrouter.ai/api/v1",
@@ -32,6 +37,7 @@ export const serverConnection: Connection = { provider: "server", base_url: "", 
 
 const settingsKey = "lore-generation";
 const connectionKey = "lore-connection";
+const catalogCacheKey = "lore-openrouter-catalog-v1";
 
 export function readConnection(): Connection {
   try {
@@ -60,6 +66,13 @@ export function providerOptions(connection: Connection) {
     : { base_url: connection.base_url, api_key: connection.api_key };
 }
 
+export function normalizeMaxTokens(value: unknown): number {
+  const tokens = Number(value);
+  return Number.isInteger(tokens) && tokens >= MIN_MAX_TOKENS && tokens <= MAX_MAX_TOKENS
+    ? tokens
+    : DEFAULT_MAX_TOKENS;
+}
+
 export function readGeneration(): Generation {
   try {
     const storage = readConnection().provider === "server" ? localStorage : sessionStorage;
@@ -70,8 +83,8 @@ export function readGeneration(): Generation {
       (value.temperature === null ||
         (typeof value.temperature === "number" && value.temperature >= 0 && value.temperature <= 2)) &&
       Number.isInteger(value.max_tokens) &&
-      value.max_tokens >= 32 &&
-      value.max_tokens <= 2048
+      value.max_tokens >= MIN_MAX_TOKENS &&
+      value.max_tokens <= MAX_MAX_TOKENS
     ) {
       return {
         ...value,
@@ -89,7 +102,10 @@ export function readGeneration(): Generation {
 
 export function saveGeneration(generation: Generation, connection: Connection): void {
   const storage = connection.provider === "server" ? localStorage : sessionStorage;
-  storage.setItem(settingsKey, JSON.stringify(generation));
+  storage.setItem(
+    settingsKey,
+    JSON.stringify({ ...generation, max_tokens: normalizeMaxTokens(generation.max_tokens) }),
+  );
 }
 
 export class EditConflict extends Error {
@@ -237,6 +253,44 @@ export function resolvePreviewMacros(text: string, userName: string, charName?: 
   return result;
 }
 
+export function readCachedOpenRouterModels(): CatalogModel[] | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(catalogCacheKey) ?? "null");
+    if (!Array.isArray(value)) return null;
+    const models: CatalogModel[] = value
+      .filter(
+        (model: unknown): model is CatalogModel =>
+          !!model &&
+          typeof (model as CatalogModel).id === "string" &&
+          !!(model as CatalogModel).id &&
+          typeof (model as CatalogModel).name === "string" &&
+          !!(model as CatalogModel).name,
+      )
+      .map((model: CatalogModel) => ({
+        id: model.id,
+        name: model.name,
+        text: model.text === true,
+      }));
+    return models.length ? models : null;
+  } catch {
+    /* Missing or damaged catalog cache is ignored. */
+    return null;
+  }
+}
+
+export function cacheOpenRouterModels(models: CatalogModel[]): void {
+  try {
+    const compact = models.map(model => ({
+      id: model.id,
+      name: model.name,
+      text: model.text,
+    }));
+    localStorage.setItem(catalogCacheKey, JSON.stringify(compact));
+  } catch {
+    /* Full or unavailable storage must not break the picker. */
+  }
+}
+
 export async function fetchOpenRouterModels(): Promise<CatalogModel[]> {
   const response = await fetch(endpoints.openrouter + "/models?output_modalities=all", {
     signal: AbortSignal.timeout(10000),
@@ -254,5 +308,7 @@ export async function fetchOpenRouterModels(): Promise<CatalogModel[]> {
       text: model.architecture?.output_modalities?.includes("text") ?? false,
     }));
   if (!models.length) throw new Error("OpenRouter catalog is empty");
-  return models.sort((a, b) => a.name.localeCompare(b.name));
+  models.sort((a, b) => a.name.localeCompare(b.name));
+  cacheOpenRouterModels(models);
+  return models;
 }

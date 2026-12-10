@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, endpoints, providerOptions, saveConnection, saveGeneration } from "../api";
+import { api, endpoints, normalizeMaxTokens, providerOptions, saveConnection, saveGeneration } from "../api";
 import type { CatalogModel, Connection, Generation, Provider, RepairMode } from "../types";
 import {
   IconCheck,
@@ -26,12 +26,14 @@ const backdropModes = [
 function OpenRouterModels({
   models,
   error,
+  fromCache,
   selected,
   select,
   reload,
 }: {
   models: CatalogModel[] | null;
   error: boolean;
+  fromCache: boolean;
   selected: string;
   select: (id: string) => void;
   reload: () => void;
@@ -127,6 +129,43 @@ function OpenRouterModels({
       ? `openrouter-model-option-${activeIndex}`
       : undefined;
 
+  // Without a catalog (request failed and no cache) the field stays a plain
+  // input so a known model ID can always be entered by hand.
+  if (!models || models.length === 0) {
+    return (
+      <div className="st-combobox">
+        <label htmlFor="openrouter-model">Модель OpenRouter</label>
+        <div className="st-combobox-control">
+          <input
+            id="openrouter-model"
+            className="st-combobox-input"
+            type="text"
+            autoComplete="off"
+            required
+            pattern={".*\\S.*"}
+            maxLength={200}
+            placeholder="Введите точный ID модели, например openai/gpt-4o-mini"
+            value={selected}
+            onChange={event => select(event.target.value)}
+          />
+        </div>
+        {error ? (
+          <div className="tools" role="status">
+            Каталог OpenRouter недоступен — введите ID модели вручную или повторите загрузку.
+            <button type="button" onClick={reload}>
+              <IconRefresh size={15} />
+              Повторить загрузку
+            </button>
+          </div>
+        ) : (
+          <small role="status">
+            Загружаем каталог OpenRouter… Пока можно ввести ID модели вручную.
+          </small>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       ref={containerRef}
@@ -155,9 +194,9 @@ function OpenRouterModels({
           aria-activedescendant={activeOptionId}
           autoComplete="off"
           required
-          disabled={!models}
+          maxLength={200}
           value={displayValue}
-          placeholder={models ? "Выберите или введите название модели" : "Загружаем модели…"}
+          placeholder="Выберите модель или введите её ID"
           onFocus={event => {
             if (!models) return;
             setOpen(true);
@@ -212,6 +251,7 @@ function OpenRouterModels({
               event.preventDefault();
               const target = selectableModels[activeIndex] ?? selectableModels[0];
               if (target) chooseModel(target.id);
+              else if (query.trim()) chooseModel(query.trim());
             } else if (event.key === "Escape" && open) {
               event.preventDefault();
               event.stopPropagation();
@@ -242,7 +282,6 @@ function OpenRouterModels({
             className={open ? "st-combobox-btn is-open" : "st-combobox-btn"}
             aria-label={open ? "Скрыть список моделей" : "Показать список моделей"}
             tabIndex={-1}
-            disabled={!models}
             onMouseDown={event => event.preventDefault()}
             onClick={() => {
               if (open) {
@@ -332,16 +371,16 @@ function OpenRouterModels({
           </div>
         )}
       </div>
-      {error ? (
+      {error && (
         <div className="tools" role="status">
-          Не удалось загрузить каталог OpenRouter.
+          {fromCache
+            ? "Каталог OpenRouter недоступен, используется кэш."
+            : "Не удалось загрузить каталог OpenRouter."}
           <button type="button" onClick={reload}>
             <IconRefresh size={15} />
             Повторить загрузку
           </button>
         </div>
-      ) : (
-        !models && <small role="status">Загружаем каталог OpenRouter…</small>
       )}
     </div>
   );
@@ -360,6 +399,7 @@ export function SettingsDialog({
   connection,
   openRouterModels,
   catalogError,
+  catalogFromCache,
   onReloadModels,
   onApply,
   canExport,
@@ -382,6 +422,7 @@ export function SettingsDialog({
   connection: Connection;
   openRouterModels: CatalogModel[] | null;
   catalogError: boolean;
+  catalogFromCache: boolean;
   onReloadModels: () => void;
   onApply: (generation: Generation, connection: Connection) => void;
   canExport: boolean;
@@ -544,7 +585,11 @@ export function SettingsDialog({
         onChange={() => setConnectionStatus("")}
         onSubmit={e => {
           e.preventDefault();
-          const value = { ...editing, model: editing.model?.trim() || null };
+          const value = {
+            ...editing,
+            max_tokens: normalizeMaxTokens(editing.max_tokens),
+            model: editing.model?.trim() || null,
+          };
           saveGeneration(value, editingConnection);
           saveConnection(editingConnection);
           onApply(value, editingConnection);
@@ -607,6 +652,7 @@ export function SettingsDialog({
             <OpenRouterModels
               models={openRouterModels}
               error={catalogError}
+              fromCache={catalogFromCache}
               selected={editing.model ?? ""}
               select={model => {
                 setConnectionStatus("");
@@ -655,7 +701,7 @@ export function SettingsDialog({
                 type="number"
                 required
                 min="32"
-                max="2048"
+                max="8192"
                 step="1"
                 value={editing.max_tokens || ""}
                 onChange={e => setEditing({ ...editing, max_tokens: Number(e.target.value) })}

@@ -30,6 +30,9 @@
   --st-success: #79c99e;
   --st-warn: #ebb86e;
   --st-warn-ink: #ffe3b8;
+  --st-info: #82aac8;
+  --st-info-soft: rgba(130, 170, 200, 0.13);
+  --st-info-ink: #d3e3ef;
   --st-player-bg: linear-gradient(155deg, rgba(130, 165, 210, 0.24), rgba(28, 36, 48, 0.72));
   --st-player-border: rgba(154, 185, 224, 0.36);
   --st-player-ink: #e6eef9;
@@ -97,6 +100,9 @@
   --st-danger-soft: rgba(247, 118, 142, 0.15);
   --st-success: #9ece6a;
   --st-warn: #e0af68;
+  --st-info: #7aa2f7;
+  --st-info-soft: rgba(122, 162, 247, 0.14);
+  --st-info-ink: #cfe0ff;
   --st-input-bg: rgba(12, 13, 18, 0.82);
   --st-card-bg: rgba(26, 28, 36, 0.66);
   --st-surface-hover: rgba(190, 206, 255, 0.065);
@@ -134,6 +140,9 @@
   --st-danger-soft: rgba(228, 124, 109, 0.15);
   --st-success: #8cc48e;
   --st-warn: #f0be73;
+  --st-info: #8fb9ad;
+  --st-info-soft: rgba(143, 185, 173, 0.13);
+  --st-info-ink: #d8ece5;
   --st-input-bg: rgba(17, 12, 9, 0.82);
   --st-card-bg: rgba(35, 25, 19, 0.66);
   --st-surface-hover: rgba(255, 226, 194, 0.065);
@@ -171,6 +180,9 @@
   --st-danger-soft: rgba(240, 123, 150, 0.15);
   --st-success: #82cfa8;
   --st-warn: #ecc080;
+  --st-info: #a8bdea;
+  --st-info-soft: rgba(168, 189, 234, 0.13);
+  --st-info-ink: #dfe6f8;
   --st-input-bg: rgba(12, 9, 20, 0.82);
   --st-card-bg: rgba(28, 22, 42, 0.66);
   --st-surface-hover: rgba(225, 202, 255, 0.065);
@@ -1490,6 +1502,54 @@ select optgroup {
 .st-warnings li .st-icon {
   margin-top: 2px;
   color: var(--st-warn);
+}
+
+/* Item notices: informational hint ("missing items"), deliberately calmer
+   than .st-warnings so it never reads as a contradiction/repair prompt. */
+.st-item-notices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px dashed color-mix(in srgb, var(--st-info) 34%, transparent);
+  background: var(--st-info-soft);
+}
+
+.st-item-notices > small {
+  font-size: var(--fs-xs);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--st-info) 78%, var(--SmartThemeBodyColor));
+  opacity: 0.9;
+}
+
+.st-item-notices-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.st-item-notices-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--st-info-ink);
+  font-size: var(--fs-sm);
+  line-height: 1.42;
+}
+
+.st-item-notices-list li .st-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--st-info);
+  opacity: 0.85;
 }
 
 .st-composer-meta {

@@ -25,11 +25,14 @@ export function CreateGameDialog({
   playerCards: PlayerCard[];
   existingNames?: string[];
   onReloadCards: () => Promise<void>;
-  onCreate: (payload: CreateGamePayload) => void;
+  onCreate: (payload: CreateGamePayload) => Promise<boolean>;
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // Synchronous latch: `submitting` only lands on the next render, so two
+  // requestSubmit() calls in the same tick would otherwise create two games.
+  const creating = useRef(false);
   const [mode, setMode] = useState<Mode>("builtin");
   const defaultBuiltinTitle = (() => {
     const base = "У переправы";
@@ -47,6 +50,7 @@ export function CreateGameDialog({
   const [greetingIndex, setGreetingIndex] = useState(0);
   const [cardPlaceName, setCardPlaceName] = useState("Начальная сцена");
   const [importing, setImporting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
   // Manual world mode state
@@ -106,74 +110,96 @@ export function CreateGameDialog({
     }
   }
 
-  function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (busy || importing) return;
-    setError("");
-
-    const chosenPlayer = playerCardId || null;
-
-    if (mode === "builtin") {
-      dialog.current?.close();
-      onCreate({
-        name: title.trim() || defaultBuiltinTitle,
-        world_id: "last_ferry",
-        player_card_id: chosenPlayer,
-      });
-      return;
+  async function submitCreate(payload: CreateGamePayload) {
+    setSubmitting(true);
+    try {
+      const created = await onCreate(payload);
+      if (created) {
+        dialog.current?.close();
+      } else {
+        setError(
+          "Не удалось создать прохождение. Введённые данные сохранены — проверьте соединение и попробуйте ещё раз.",
+        );
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : "Не удалось создать прохождение. Введённые данные сохранены.",
+      );
+    } finally {
+      setSubmitting(false);
     }
+  }
 
-    if (mode === "card") {
-      if (!selectedCard) {
-        setError("Импортируйте или выберите карточку SillyTavern.");
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (creating.current || busy || importing || submitting) return;
+    creating.current = true;
+    setError("");
+    const chosenPlayer = playerCardId || null;
+    try {
+      if (mode === "builtin") {
+        await submitCreate({
+          name: title.trim() || defaultBuiltinTitle,
+          world_id: "last_ferry",
+          player_card_id: chosenPlayer,
+        });
         return;
       }
-      dialog.current?.close();
-      onCreate({
-        name: title.trim() || selectedCard.name.slice(0, 80),
-        world_id: "card",
-        card_id: selectedCard.id,
-        greeting_index: greetingIndex,
-        place_name: cardPlaceName.trim() || "Начальная сцена",
-        player_card_id: chosenPlayer,
-      });
-      return;
-    }
 
-    const places = placesText
-      .split("\n")
-      .map(line => line.trim())
-      .filter(Boolean);
-    if (!worldName.trim()) {
-      setError("Укажите название мира.");
-      return;
+      if (mode === "card") {
+        if (!selectedCard) {
+          setError("Импортируйте или выберите карточку SillyTavern.");
+          return;
+        }
+        await submitCreate({
+          name: title.trim() || selectedCard.name.slice(0, 80),
+          world_id: "card",
+          card_id: selectedCard.id,
+          greeting_index: greetingIndex,
+          place_name: cardPlaceName.trim() || "Начальная сцена",
+          player_card_id: chosenPlayer,
+        });
+        return;
+      }
+
+      const places = placesText
+        .split("\n")
+        .map(line => line.trim())
+        .filter(Boolean);
+      if (!worldName.trim()) {
+        setError("Укажите название мира.");
+        return;
+      }
+      if (!intro.trim()) {
+        setError("Напишите вступление первой сцены.");
+        return;
+      }
+      await submitCreate({
+        name: title.trim() || worldName.trim(),
+        world_id: "custom",
+        player_card_id: chosenPlayer,
+        custom_world: {
+          world_name: worldName.trim(),
+          intro: intro.trim(),
+          scenario: scenario.trim(),
+          places: places.length ? places : ["Начальная сцена"],
+          characters: manualNpcName.trim()
+            ? [
+                {
+                  name: manualNpcName.trim(),
+                  description: manualNpcDesc.trim(),
+                  voice: manualNpcVoice.trim(),
+                },
+              ]
+            : [],
+          imported_card_ids: pickedImportIds,
+        },
+      });
+    } finally {
+      creating.current = false;
     }
-    if (!intro.trim()) {
-      setError("Напишите вступление первой сцены.");
-      return;
-    }
-    dialog.current?.close();
-    onCreate({
-      name: title.trim() || worldName.trim(),
-      world_id: "custom",
-      player_card_id: chosenPlayer,
-      custom_world: {
-        world_name: worldName.trim(),
-        intro: intro.trim(),
-        scenario: scenario.trim(),
-        places: places.length ? places : ["Начальная сцена"],
-        characters: manualNpcName.trim()
-          ? [
-              {
-                name: manualNpcName.trim(),
-                description: manualNpcDesc.trim(),
-                voice: manualNpcVoice.trim(),
-              },
-            ]
-          : [],
-        imported_card_ids: pickedImportIds,
-      },
-    });
   }
 
   const greetings = selectedCard?.greetings ?? [];
@@ -184,6 +210,11 @@ export function CreateGameDialog({
       ref={dialog}
       className="st-dialog st-dialog-lg"
       aria-labelledby="create-game-title"
+      onCancel={e => {
+        // A create request is in flight: ignore Escape so the dialog cannot
+        // disappear mid-request.
+        if (submitting) e.preventDefault();
+      }}
       onClose={onClose}
     >
       <div className="st-dialog-head">
@@ -195,6 +226,7 @@ export function CreateGameDialog({
           type="button"
           className="st-icon-btn"
           aria-label="Закрыть"
+          disabled={submitting}
           onClick={() => dialog.current?.close()}
         >
           <IconClose size={18} />
@@ -516,20 +548,26 @@ export function CreateGameDialog({
         <div className="st-dialog-actions tools">
           <button
             className="gold"
-            disabled={busy || importing || (mode === "card" && !selectedCard)}
+            disabled={
+              busy || importing || submitting || (mode === "card" && !selectedCard)
+            }
+            aria-busy={submitting}
           >
             <IconSparkles size={16} />
             <span>
-              {mode === "card"
-                ? "Начать с карточки"
-                : mode === "manual"
-                  ? "Создать мир"
-                  : "Начать"}
+              {submitting
+                ? "Создаём…"
+                : mode === "card"
+                  ? "Начать с карточки"
+                  : mode === "manual"
+                    ? "Создать мир"
+                    : "Начать"}
             </span>
           </button>
           <button
             type="button"
             className="st-btn-ghost"
+            disabled={submitting}
             onClick={() => dialog.current?.close()}
           >
             Закрыть

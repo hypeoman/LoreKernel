@@ -141,10 +141,7 @@ export function InventoryEditor({
                 className="st-btn-danger"
                 disabled={busy}
                 onClick={() => {
-                  const warning = ["sword", "token"].includes(item.id)
-                    ? " Это может закрыть переправу."
-                    : "";
-                  if (window.confirm(`Удалить «${item.name}» из прохождения?${warning}`)) {
+                  if (window.confirm(`Удалить «${item.name}» из прохождения?`)) {
                     void save({ kind: "delete", item: item.id });
                   }
                 }}
