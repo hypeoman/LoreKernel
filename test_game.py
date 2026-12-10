@@ -88,6 +88,8 @@ class Gameplay(unittest.TestCase):
             return {"content": "Лев просит показать марку.\n<turn>" + json.dumps(effects) + "</turn>",
                     "_total_tokens": 100}
 
+        # Knowledge edits above bump the game revision; always send the current one.
+        version = api.view(self.gid)["version"]
         for mode, count, tokens in [("shared", 1, 100), ("selective", 3, 225), ("individual", 4, 250)]:
             with self.subTest(mode=mode):
                 responses = [narrative(requests)]
@@ -96,7 +98,7 @@ class Gameplay(unittest.TestCase):
                     if mode == "individual":
                         responses += [{"content": "Мара кивает.", "_total_tokens": 25}]
                     responses += [narrative([])]
-                data = ChatInput(id=uuid4(), version=1, message=message, review=True,
+                data = ChatInput(id=uuid4(), version=version, message=message, review=True,
                                  generation=Generation(model="local", npc_mode=mode))
                 with patch.object(llm, "completion", side_effect=responses) as complete:
                     draft = api.draft(self.gid, data)
@@ -388,7 +390,11 @@ class Gameplay(unittest.TestCase):
         ):
             inn_draft = api.draft(
                 self.gid,
-                ChatInput(id=uuid4(), version=0, message="Осматриваюсь в таверне."),
+                ChatInput(
+                    id=uuid4(),
+                    version=api.view(self.gid)["version"],
+                    message="Осматриваюсь в таверне.",
+                ),
             )
             api.commit(self.gid, inn_draft["id"])
             inn_prompt = complete.call_args.args[0]["messages"][0]["content"]

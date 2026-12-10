@@ -26,8 +26,14 @@ def create_db_engine(url: str | None = None) -> Engine:
     if engine.dialect.name == "sqlite":
 
         @event.listens_for(engine, "connect")
-        def enable_foreign_keys(connection, _):
+        def configure_sqlite(connection, _):
+            # Enforce declared cascades, wait out short writer bursts, and keep
+            # readers unblocked by the single writer (WAL + NORMAL is durable
+            # across process crashes, only a power loss can lose the last commit).
             connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=30000")
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
 
     return engine
 

@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from heapq import nlargest
+import logging
 import os
 from typing import Any
 from uuid import uuid4
@@ -25,6 +26,7 @@ from lore.db import (
     imported_cards,
     player_cards,
     relationships,
+    replay_quotes,
     turns,
 )
 from lore.models import (
@@ -88,6 +90,23 @@ class _TurnOutcome:
 
 def _resolve_engine(engine: Engine | None) -> Engine:
     return engine if engine is not None else database.db
+
+
+_log = logging.getLogger("lore.engine")
+
+
+def _bump(conn, gid: str) -> None:
+    """Advance the game revision atomically, once per mutating request.
+
+    Game-scoped edits (cast, knowledge, relationships, persona) change state the
+    player is looking at, so any version held by a client becomes stale and the
+    next commit is forced to reload the scene instead of playing unseen state.
+    """
+    conn.execute(
+        update(games)
+        .where(games.c.id == gid)
+        .values(revision=games.c.revision + 1)
+    )
 
 
 def pack_snapshot(
@@ -971,6 +990,7 @@ def switch_player_card(
             .where(games.c.id == gid)
             .values(player_card_id=data.player_card_id)
         )
+        _bump(conn, gid)
     return view_game(gid, engine=engine)
 
 
@@ -1039,6 +1059,7 @@ def add_to_cast(
             }
 
         conn.execute(insert(character_cards).values(**values))
+        _bump(conn, gid)
     return view_game(gid, engine=engine)
 
 
@@ -1095,6 +1116,7 @@ def remove_from_cast(
                 character_cards.c.character == character,
             )
         )
+        _bump(conn, gid)
     return view_game(gid, engine=engine)
 
 
@@ -1122,6 +1144,7 @@ def add_knowledge(
                 created=datetime.now(UTC).isoformat(),
             )
         )
+        _bump(conn, gid)
         return game_knowledge(conn, gid)
 
 
@@ -1139,6 +1162,7 @@ def delete_knowledge(
                 character_knowledge.c.id == knowledge_id,
             )
         )
+        _bump(conn, gid)
         return game_knowledge(conn, gid)
 
 
@@ -1178,6 +1202,7 @@ def edit_relationship(
                 update(relationships).where(*pair).values(label=data.label)
             ).rowcount:
                 conn.execute(insert(relationships).values(game=gid, **data.model_dump()))
+            _bump(conn, gid)
             return game_relationships(conn, gid)
     except IntegrityError as error:
         raise HTTPException(409, "Связь уже изменена. Обновите прохождение.") from error
@@ -1219,6 +1244,7 @@ def edit_card(
                 raise HTTPException(
                     409, "Карточка изменилась в другом окне. Откройте её заново."
                 )
+            _bump(conn, gid)
             updated_pcard = {
                 **dict(pcard),
                 "name": next_name,
@@ -1330,6 +1356,7 @@ def edit_card(
                     409, "Карточка изменилась в другом окне. Откройте её заново."
                 )
 
+        _bump(conn, gid)
         updated_stored = _stored_cards(conn, gid)
         updated_world = _resolve_game_world(game, updated_stored, pcard, world_id)
         cards = scene_cards(
@@ -1344,7 +1371,7 @@ def draft_result(
     state: dict[str, Any],
     action: dict[str, Any],
 ) -> dict[str, Any]:
-    return {
+    result = {
         "id": tid,
         "answer": answer,
         "minutes": state.get("minutes", 0),
@@ -1354,6 +1381,11 @@ def draft_result(
         "estimated_tokens": action.get("estimated_tokens", False),
         "calls": action.get("calls", 0),
     }
+    # Notices are informational only (e.g. skipped items); they must never be
+    # mistaken for contradictions that drive the paid repair loop.
+    if action.get("notices"):
+        result["notices"] = list(action["notices"])
+    return result
 
 
 def replay(
@@ -1386,6 +1418,7 @@ def apply_reply(
     *,
     review: bool,
     structured: bool = False,
+    skipped: list[str] | None = None,
 ) -> tuple[str, TurnEffects, list[str]]:
     narrative, effects = llm.parse_turn_reply(
         reply, review=review, structured=structured
@@ -1395,15 +1428,18 @@ def apply_reply(
     place = state["place"]
     holders = {*world.present(place), place}
     created: list[str] = []
+    # Skipped items are informational in every mode: a duplicate or an
+    # unreachable owner is never a contradiction, so review turns must not
+    # block (and trigger the paid repair loop) because of one. The state is
+    # simply left untouched for that item.
+    dropped = skipped if skipped is not None else []
     names = {item["name"].casefold() for item in world.inventory(state)}
     for item in effects.items[:5]:
         if item.owner in holders and item.name.casefold() not in names:
             created.append(world.create_item(state, item))
             names.add(item.name.casefold())
-        elif review:
-            raise ValueError(
-                f"Предмет «{item.name}» уже учтён или указан недоступный владелец."
-            )
+        else:
+            dropped.append(item.name)
     return narrative, effects, created
 
 
@@ -1498,6 +1534,8 @@ def _load_turn_context(
             or previous["base"] != data.version
             or previous["message"] != data.message
             or previous["action"].get("replaces") != replaces
+            # Only real contradictions (``warnings``) justify a repair pass;
+            # informational ``notices`` must not qualify.
             or not previous["action"].get("warnings")
         ):
             raise HTTPException(422, "Черновик для исправления не найден.")
@@ -1652,9 +1690,11 @@ def _execute_free_reply(
     raw_reply, tokens, estimated = ask(messages, reply_schema)
     calls = 1
     working = deepcopy(state)
+    skipped: list[str] = []
     try:
         narrative, effects, created = apply_reply(
-            raw_reply, working, world, review=data.review, structured=structured
+            raw_reply, working, world, review=data.review, structured=structured,
+            skipped=skipped,
         )
         decisions = {}
         if data.generation.npc_mode != "shared" and not effects.contradictions:
@@ -1695,8 +1735,10 @@ def _execute_free_reply(
             tokens += used
             estimated |= estimate
             working = deepcopy(state)
+            skipped = []
             narrative, effects, created = apply_reply(
-                raw_reply, working, world, review=data.review, structured=structured
+                raw_reply, working, world, review=data.review, structured=structured,
+                skipped=skipped,
             )
         _validate_observations(world, state["place"], effects)
         reply = Reply(narrative, effects, created, tokens, estimated)
@@ -1724,13 +1766,21 @@ def _execute_free_reply(
         action["applied"] = [
             proposal.model_dump() for proposal in reply.effects.actions
         ]
+    # ``warnings`` stays reserved for contradictions / state problems that must
+    # trigger the repair loop. Skipped items are purely informational, so they
+    # travel under ``notices`` and never cause another paid LLM call.
     action.update(
-        warnings=reply.effects.contradictions,
+        warnings=[*reply.effects.contradictions],
         blocked=reply.blocked,
         tokens=reply.tokens,
         estimated_tokens=reply.estimated_tokens,
         calls=calls,
     )
+    if skipped:
+        action["notices"] = [
+            f"Предмет «{name}» не добавлен: он уже учтён или указан недоступный владелец."
+            for name in skipped
+        ]
     return _TurnOutcome(
         answer=reply.answer,
         action=action,
@@ -1920,6 +1970,42 @@ def _persist_turn(
     return draft_result(tid, outcome.answer, ctx.state, outcome.action)
 
 
+def _sweep_stale_drafts(conn, gid: str, revision: int) -> int:
+    """Delete drafts whose base is already behind, they can never be committed.
+
+    A draft commits only while ``games.revision == turn.base``; once the head
+    moved past its base the row is dead weight (the UI does not show it either).
+    """
+    stale = select(turns.c.id).where(
+        turns.c.game == gid,
+        turns.c.sequence.is_(None),
+        turns.c.base < revision,
+    )
+    conn.execute(
+        delete(generation_settings).where(generation_settings.c.turn_id.in_(stale))
+    )
+    return conn.execute(
+        delete(turns).where(
+            turns.c.game == gid,
+            turns.c.sequence.is_(None),
+            turns.c.base < revision,
+        )
+    ).rowcount
+
+
+def _log_turn(gid: str, model: str, result: Mapping[str, Any]) -> None:
+    """One INFO line per generated turn: ids and counters only, never text or keys."""
+    _log.info(
+        "turn game=%s draft=%s model=%s tokens=%s estimated=%s blocked=%s",
+        gid,
+        result.get("id"),
+        model or "движок",
+        result.get("tokens", 0),
+        bool(result.get("estimated_tokens")),
+        bool(result.get("blocked")),
+    )
+
+
 def generate_turn(
     gid: str,
     data: ChatInput,
@@ -1935,8 +2021,18 @@ def generate_turn(
     with db_engine.connect() as conn:
         old = conn.execute(select(turns).where(turns.c.id == tid)).mappings().first()
         if old:
-            return replay(conn, old, gid, data, requested_settings)
-    history_edits.reconcile_pending(db_engine, gid, data)
+            result = replay(conn, old, gid, data, requested_settings)
+            _log_turn(gid, data.generation.effective_model(), result)
+            return result
+    # Reconciliation publishes a new head revision the client has never seen,
+    # so adopt it before the context guard compares versions.
+    reconciled = history_edits.reconcile_pending(db_engine, gid, data)
+    if reconciled is not None:
+        data.version = reconciled
+    with db_engine.begin() as conn:
+        # Loading a game is the cheap moment to drop drafts orphaned by the head.
+        # view_game stays read-only on purpose: it is the per-render hot path.
+        _sweep_stale_drafts(conn, gid, game_row(conn, gid)["revision"])
     with db_engine.connect() as conn:
         ctx = _load_turn_context(conn, gid, data, world_id)
 
@@ -1952,7 +2048,7 @@ def generate_turn(
     if data.replaces:
         outcome.action["replaces"] = str(data.replaces)
 
-    return _persist_turn(
+    result = _persist_turn(
         db_engine,
         gid,
         tid,
@@ -1962,6 +2058,8 @@ def generate_turn(
         ctx,
         immediate=immediate,
     )
+    _log_turn(gid, outcome.model, result)
+    return result
 
 
 def commit_turn(
@@ -1981,7 +2079,9 @@ def commit_turn(
             ).scalar_one_or_none()
             if branch_version is not None:
                 return {"branch": tid, "version": branch_version}
-            raise HTTPException(404, "Черновик не найден.")
+            # The draft may have been swept after the head moved past its base,
+            # which is the same situation as a lost commit race.
+            raise HTTPException(409, "Черновик не найден. Обновите сцену.")
         if row["action"].get("blocked"):
             raise HTTPException(
                 422, "Исправьте изменения состояния перед принятием хода."
@@ -2018,6 +2118,11 @@ def commit_turn(
                 )
                 if not saved.rowcount:
                     raise HTTPException(409, "Ход отменён.")
+                # Every other draft of this game targets a base below the new
+                # head, so it is uncommittable by construction; drop it here
+                # instead of leaving dead rows behind (the committed turn now
+                # has a sequence and is never matched).
+                _sweep_stale_drafts(conn, gid, next_version)
             elif (
                 conn.execute(select(turns.c.sequence).where(turns.c.id == tid)).scalar()
                 is None
@@ -2195,3 +2300,66 @@ def cancel_draft(
             )
         )
     return {"id": tid}
+
+
+def _game_subtree(conn, gid: str) -> list[str]:
+    """Collect a game and every branch published from it, descendants included."""
+    ids = {gid}
+    pending = [gid]
+    while pending:
+        current = pending.pop()
+        children = conn.execute(
+            select(branch_origins.c.game).where(branch_origins.c.parent == current)
+        ).scalars()
+        for child in children:
+            if child not in ids:
+                ids.add(child)
+                pending.append(child)
+    return sorted(ids)
+
+
+def delete_game(
+    gid: str,
+    *,
+    branches: bool = False,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Delete a game with all of its turns and records.
+
+    ``branches=False`` refuses to delete a game that has child branches;
+    ``branches=True`` deletes the whole descendant subtree. Order matters:
+    ``branch_origin`` and ``replay_quote`` reference turns and games, and
+    ``turn.game`` has no foreign key, so turns are always removed explicitly.
+    """
+    db_engine = _resolve_engine(engine)
+    with db_engine.begin() as conn:
+        game_row(conn, gid)
+        children = conn.execute(
+            select(branch_origins.c.game).where(branch_origins.c.parent == gid)
+        ).scalars().all()
+        if children and not branches:
+            raise HTTPException(
+                409,
+                "У прохождения есть ветки. Подтвердите удаление вместе с ветками.",
+            )
+        ids = _game_subtree(conn, gid)
+        turn_ids = select(turns.c.id).where(turns.c.game.in_(ids))
+        conn.execute(
+            delete(branch_origins).where(
+                branch_origins.c.game.in_(ids) | branch_origins.c.parent.in_(ids)
+            )
+        )
+        conn.execute(delete(replay_quotes).where(replay_quotes.c.game.in_(ids)))
+        conn.execute(
+            delete(generation_settings).where(
+                generation_settings.c.turn_id.in_(turn_ids)
+            )
+        )
+        conn.execute(delete(turns).where(turns.c.game.in_(ids)))
+        conn.execute(delete(character_cards).where(character_cards.c.game.in_(ids)))
+        conn.execute(delete(relationships).where(relationships.c.game.in_(ids)))
+        conn.execute(
+            delete(character_knowledge).where(character_knowledge.c.game.in_(ids))
+        )
+        conn.execute(delete(games).where(games.c.id.in_(ids)))
+    return {"id": gid, "deleted": ids}

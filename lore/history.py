@@ -212,29 +212,53 @@ def _prepare_edit(ctx, row, later, head, data, options):
                               "message": problem, "version": options.version})
 
 
+class _ReconcileRace(Exception):
+    """A pending edit was reconciled concurrently; retry with a fresh revision."""
+
+
 def reconcile_pending(database, gid, options):
+    """Merge every pending answer edit into the head, advancing the revision each time.
+
+    Returns the resulting game revision when at least one edit was reconciled,
+    otherwise None. Callers must adopt the returned revision before loading the
+    next turn context: the reconciled head is a new version the client has not seen.
+    """
+    version = options.version
+    reconciled = False
+    races = 0
     while True:
-        with database.connect() as conn:
-            query = select(turns).where(turns.c.game == gid, turns.c.previous_answer.is_not(None),
-                                        turns.c.sequence.is_not(None))
-            row = conn.execute(query.order_by(turns.c.sequence).limit(1)).mappings().first()
-            if not row:
-                return
-            data, ctx = _context(conn, gid, row, options, options.version)
-            later = _later_rows(conn, gid, row["sequence"])
-            head = engine.game_row(conn, gid)["state"]
-        snap, action, updates, new_head = _prepare_edit(ctx, row, later, head, data, options)
-        with database.begin() as conn:
-            _lock(conn, gid, options.version)
-            if not conn.execute(update(turns).where(turns.c.id == row["id"],
-                    turns.c.previous_answer == row["previous_answer"]).values(
-                    previous_answer=None, snapshot=snap, action=action)).rowcount:
-                continue
-            for turn_id, values in updates:
-                conn.execute(update(turns).where(turns.c.id == turn_id).values(**values))
-            if engine.game_row(conn, gid)["state"] != head:
-                raise HTTPException(409, "Состояние мира изменилось во время согласования. Повторите ход.")
-            conn.execute(update(games).where(games.c.id == gid).values(state=new_head))
+        try:
+            with database.connect() as conn:
+                query = select(turns).where(turns.c.game == gid, turns.c.previous_answer.is_not(None),
+                                            turns.c.sequence.is_not(None))
+                row = conn.execute(query.order_by(turns.c.sequence).limit(1)).mappings().first()
+                if not row:
+                    return version if reconciled else None
+                if reconciled or races > 0:
+                    # A previous iteration or concurrent race published a new revision.
+                    version = engine.game_row(conn, gid)["revision"]
+                data, ctx = _context(conn, gid, row, options, version)
+                later = _later_rows(conn, gid, row["sequence"])
+                head = engine.game_row(conn, gid)["state"]
+            snap, action, updates, new_head = _prepare_edit(ctx, row, later, head, data, options)
+            with database.begin() as conn:
+                _lock(conn, gid, version, advance=True)
+                if not conn.execute(update(turns).where(turns.c.id == row["id"],
+                        turns.c.previous_answer == row["previous_answer"]).values(
+                        previous_answer=None, snapshot=snap, action=action)).rowcount:
+                    raise _ReconcileRace
+                for turn_id, values in updates:
+                    conn.execute(update(turns).where(turns.c.id == turn_id).values(**values))
+                if engine.game_row(conn, gid)["state"] != head:
+                    raise HTTPException(409, "Состояние мира изменилось во время согласования. Повторите ход.")
+                conn.execute(update(games).where(games.c.id == gid).values(state=new_head))
+        except _ReconcileRace:
+            races += 1
+            if races > 4:
+                raise HTTPException(409, "Прохождение изменилось. Обновите сцену.") from None
+            continue
+        version += 1
+        reconciled = True
 
 
 def _estimate(ctx, row, answer, later, options):

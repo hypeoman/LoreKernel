@@ -209,6 +209,8 @@ class Milestone5AuthorAndStructuredOutput(unittest.TestCase):
         }
         pending = {"place": "pier", "delay": 2, "premise": "Гонец вышел с письмом."}
         effects = {"minutes": 3, "actions": [], "events": [event], "pending": [pending]}
+        # Knowledge edits above bump the game revision; draft against the current one.
+        version = api.view(self.gid)["version"]
         with patch.object(
             llm,
             "completion",
@@ -218,7 +220,7 @@ class Milestone5AuthorAndStructuredOutput(unittest.TestCase):
                 self.gid,
                 ChatInput(
                     id=uuid4(),
-                    version=0,
+                    version=version,
                     message="Слушаю Мару.",
                     review=True,
                     generation=Generation(
@@ -229,7 +231,7 @@ class Milestone5AuthorAndStructuredOutput(unittest.TestCase):
         api.commit(self.gid, draft["id"])
 
         author = api.author_view(self.gid)
-        self.assertEqual(author["version"], 1)
+        self.assertEqual(author["version"], version + 1)
         self.assertEqual(author["minutes"], 3)
         self.assertEqual(author["story_events"][0]["fact"], event["fact"])
         self.assertEqual(author["pending_events"][0]["premise"], pending["premise"])
@@ -241,21 +243,21 @@ class Milestone5AuthorAndStructuredOutput(unittest.TestCase):
 
         with self.assertRaises(HTTPException) as stale:
             api.edit_author_state(
-                self.gid, AuthorStateEdit(version=0, place="pier", minutes=9)
+                self.gid, AuthorStateEdit(version=version, place="pier", minutes=9)
             )
         self.assertEqual(stale.exception.status_code, 409)
         with self.assertRaises(HTTPException) as invalid:
             api.edit_author_state(
-                self.gid, AuthorStateEdit(version=1, place="nowhere")
+                self.gid, AuthorStateEdit(version=version + 1, place="nowhere")
             )
         self.assertEqual(invalid.exception.status_code, 422)
 
         scene = api.edit_author_state(
-            self.gid, AuthorStateEdit(version=1, place="pier", minutes=42)
+            self.gid, AuthorStateEdit(version=version + 1, place="pier", minutes=42)
         )
-        self.assertEqual((scene["version"], scene["place_id"], scene["minutes"]), (2, "pier", 42))
+        self.assertEqual((scene["version"], scene["place_id"], scene["minutes"]), (version + 2, "pier", 42))
         updated = api.author_view(self.gid)
-        self.assertEqual((updated["version"], updated["place_id"], updated["minutes"]), (2, "pier", 42))
+        self.assertEqual((updated["version"], updated["place_id"], updated["minutes"]), (version + 2, "pier", 42))
 
 
 if __name__ == "__main__":
