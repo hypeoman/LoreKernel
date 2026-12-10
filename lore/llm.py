@@ -1,8 +1,11 @@
 """OpenAI-compatible Chat Completions client, prompt builder, and <turn> parser."""
 
 import json
+import logging
+import math
 import os
 import re
+import time
 from copy import deepcopy
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -28,6 +31,76 @@ class DirectEndpoint(HTTPRedirectHandler):
         return None
 
 
+logger = logging.getLogger("lore.llm")
+
+_DEFAULT_TIMEOUT = 150.0
+_MIN_TIMEOUT = 10.0
+_MAX_TIMEOUT = 300.0
+_RETRY_STATUS = 429
+_DEFAULT_RETRY_DELAY = 2.0
+_MAX_RETRY_DELAY = 30.0
+
+
+def _timeout_seconds() -> float:
+    """LLM_TIMEOUT from env: default 150 s, safely clamped to 10..300 s."""
+    try:
+        value = float(os.getenv("LLM_TIMEOUT", ""))
+    except ValueError:
+        return _DEFAULT_TIMEOUT
+    if not math.isfinite(value):
+        return _DEFAULT_TIMEOUT
+    return min(_MAX_TIMEOUT, max(_MIN_TIMEOUT, value))
+
+
+def _retry_delay(headers: Any) -> float:
+    raw = headers.get("Retry-After") if headers is not None else None
+    try:
+        delay = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_RETRY_DELAY
+    if not math.isfinite(delay):
+        return _DEFAULT_RETRY_DELAY
+    return min(_MAX_RETRY_DELAY, max(0.0, delay))
+
+
+def _provider_error_message(status: int) -> str:
+    if status == 400:
+        return (
+            "Провайдер отклонил запрос (HTTP 400): неверные параметры запроса "
+            "или модели. Проверьте ID модели и настройки генерации."
+        )
+    if status in (401, 403):
+        return (
+            f"Доступ запрещён (HTTP {status}): проверьте API-ключ и права доступа."
+        )
+    if status == 404:
+        return (
+            "Провайдер не нашёл модель или endpoint (HTTP 404). "
+            "Проверьте базовый URL и ID модели."
+        )
+    if status == _RETRY_STATUS:
+        return (
+            "Превышен лимит запросов провайдера (HTTP 429) даже после повторной "
+            "попытки. Подождите немного и повторите запрос."
+        )
+    if status >= 500:
+        return f"Ошибка на стороне провайдера (HTTP {status}). Повторите запрос позже."
+    return f"Провайдер вернул HTTP {status}. Проверьте URL, ключ и ID модели."
+
+
+def _log_call(
+    host: str, model: str, started: float, status: Any, tokens: Any
+) -> None:
+    logger.info(
+        "llm request host=%s model=%s duration_ms=%d status=%s tokens=%s",
+        host,
+        model or "-",
+        int((time.monotonic() - started) * 1000),
+        status,
+        tokens if isinstance(tokens, int) else "-",
+    )
+
+
 def completion(payload: dict[str, Any], connection: Connection | None = None) -> dict[str, Any]:
     headers = {"Content-Type": "application/json"}
     key = (
@@ -42,40 +115,78 @@ def completion(payload: dict[str, Any], connection: Connection | None = None) ->
         if connection
         else os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1")
     )
-    req = Request(
-        base.rstrip("/") + "/chat/completions",
-        data=json.dumps(payload).encode(),
-        headers=headers,
-    )
-    try:
-        with build_opener(DirectEndpoint()).open(req, timeout=60) as response:
-            result = json.load(response)
-            message = result["choices"][0]["message"]
-            if not isinstance(message, dict):
-                raise TypeError("Некорректный ответ модели.")
+    url = base.rstrip("/") + "/chat/completions"
+    host = urlsplit(base).hostname or "unknown"
+    model = payload.get("model")
+    model_label = model if isinstance(model, str) else ""
+    body = json.dumps(payload).encode()
+    timeout = _timeout_seconds()
+    attempt = 0
+    while True:
+        attempt += 1
+        started = time.monotonic()
+        try:
+            request = Request(url, data=body, headers=headers)
+            with build_opener(DirectEndpoint()).open(request, timeout=timeout) as response:
+                status = response.status
+                raw = response.read()
+        except HTTPError as error:
+            _log_call(host, model_label, started, error.code, None)
+            if error.code == _RETRY_STATUS and attempt == 1:
+                time.sleep(_retry_delay(getattr(error, "headers", None)))
+                continue
+            raise ValueError(_provider_error_message(error.code)) from error
+        except (URLError, TimeoutError, OSError) as error:
+            _log_call(host, model_label, started, type(error).__name__, None)
+            raise ValueError(
+                "Не удалось получить ответ от API Chat Completions. "
+                "Проверьте базовый URL и доступность провайдера."
+            ) from error
+        try:
+            result = json.loads(raw)
+            choice = result["choices"][0]
+            message = choice["message"]
+            finish_reason = choice.get("finish_reason")
             usage = result.get("usage")
-            return {
-                **message,
-                "_total_tokens": (
-                    usage.get("total_tokens") if isinstance(usage, dict) else None
-                ),
-            }
-    except HTTPError as error:
-        raise ValueError(
-            f"Провайдер вернул HTTP {error.code}. Проверьте URL, ключ и ID модели."
-        ) from error
-    except (
-        URLError,
-        TimeoutError,
-        ValueError,
-        OSError,
-        KeyError,
-        IndexError,
-        TypeError,
-    ) as error:
-        raise ValueError(
-            "Не удалось получить ответ от API Chat Completions."
-        ) from error
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            _log_call(host, model_label, started, "invalid-response", None)
+            raise ValueError(
+                "Провайдер вернул некорректный ответ Chat Completions."
+            ) from error
+        if not isinstance(message, dict):
+            _log_call(host, model_label, started, "invalid-response", None)
+            raise ValueError(
+                "Провайдер вернул некорректный ответ Chat Completions."
+            )
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        _log_call(host, model_label, started, status, tokens)
+        return {
+            **message,
+            "_total_tokens": tokens,
+            "_finish_reason": finish_reason,
+        }
+
+
+_STRICT_SCHEMA_FORBIDDEN_KEYS = frozenset(
+    {
+        "default",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minProperties",
+        "maxProperties",
+        "pattern",
+        "format",
+        "const",
+    }
+)
 
 
 def _strict_schema(model: type[BaseModel]) -> dict[str, Any]:
@@ -84,12 +195,24 @@ def _strict_schema(model: type[BaseModel]) -> dict[str, Any]:
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
+            if "const" in node:
+                const_val = node.pop("const")
+                if "enum" not in node:
+                    node["enum"] = [const_val]
+            for key in _STRICT_SCHEMA_FORBIDDEN_KEYS:
+                node.pop(key, None)
             properties = node.get("properties")
-            if node.get("type") == "object" and isinstance(properties, dict):
+            if node.get("type") == "object":
                 node["additionalProperties"] = False
-                node["required"] = list(properties)
-            for value in node.values():
-                walk(value)
+                node["required"] = (
+                    list(properties) if isinstance(properties, dict) else []
+                )
+            for key, value in node.items():
+                if key in ("properties", "$defs") and isinstance(value, dict):
+                    for sub in value.values():
+                        walk(sub)
+                else:
+                    walk(value)
         elif isinstance(node, list):
             for value in node:
                 walk(value)
@@ -135,6 +258,12 @@ def chat_reply(
             },
         }
     response = completion(payload, connection)
+    if response.get("_finish_reason") == "length":
+        raise ValueError(
+            "Ответ модели обрезан по лимиту max_tokens="
+            f"{generation.max_tokens}. Увеличьте лимит токенов в настройках "
+            "генерации (допустимо до 8192) и повторите запрос."
+        )
     reply = response.get("content")
     if not isinstance(reply, str) or not reply.strip():
         raise ValueError(

@@ -1,6 +1,7 @@
 """Pydantic schemas and domain models for LoreKernel."""
 
 from dataclasses import dataclass
+import ipaddress
 import os
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -30,7 +31,7 @@ class CustomWorldInput(BaseModel, extra="forbid", str_strip_whitespace=True):
     imported_card_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
-class Game(BaseModel):
+class Game(BaseModel, extra="forbid"):
     name: str | None = Field(default=None, max_length=80)
     world_id: str | None = Field(default=None, max_length=80)
     card_id: str | None = Field(default=None, max_length=80)
@@ -100,7 +101,7 @@ class KnowledgeCreate(BaseModel, extra="forbid", str_strip_whitespace=True):
 class Generation(BaseModel, extra="forbid"):
     model: str | None = Field(default=None, max_length=200)
     temperature: float | None = Field(default=None, ge=0, le=2)
-    max_tokens: int = Field(default=350, ge=32, le=2048)
+    max_tokens: int = Field(default=1100, ge=32, le=8192)
     npc_mode: Literal["shared", "selective", "individual"] = "selective"
     output: Literal["plain", "structured"] = "plain"
 
@@ -129,6 +130,26 @@ class Connection(BaseModel, extra="forbid"):
             or url.fragment
         ):
             raise ValueError("Укажите базовый HTTP(S) URL API без ключа и параметров.")
+        try:
+            address = ipaddress.ip_address(url.hostname)
+        except ValueError:
+            address = None
+        is_link_local = bool(
+            address is not None
+            and (
+                address.is_link_local
+                or (
+                    isinstance(address, ipaddress.IPv6Address)
+                    and address.ipv4_mapped is not None
+                    and address.ipv4_mapped.is_link_local
+                )
+            )
+        )
+        if is_link_local:
+            raise ValueError(
+                "Адрес из link-local диапазона (169.254.0.0/16, fe80::/10) запрещён. "
+                "Укажите адрес локальной модели или провайдера API."
+            )
         return value
 
 
@@ -142,6 +163,18 @@ class InventoryEdit(BaseModel, extra="forbid", str_strip_whitespace=True):
     item: str = Field(default="", max_length=80)
     name: str = Field(default="", max_length=100)
     owner: str = Field(default="", max_length=80)
+
+    @model_validator(mode="after")
+    def validate_required_fields(self) -> "InventoryEdit":
+        if self.kind == "create" and not self.name:
+            raise ValueError("Для создания предмета укажите название (поле name).")
+        if self.kind == "update" and (not self.item or not self.name):
+            raise ValueError(
+                "Для изменения предмета укажите сам предмет (item) и новое название (name)."
+            )
+        if self.kind in ("move", "delete") and not self.item:
+            raise ValueError("Для перемещения или удаления предмета укажите предмет (item).")
+        return self
 
 
 class Action(BaseModel, extra="forbid"):
@@ -248,7 +281,7 @@ class ForkRequest(EditRequest, HistoryOptions):
     pass
 
 
-class ChatInput(BaseModel):
+class ChatInput(BaseModel, extra="forbid"):
     generation: Generation = Field(default_factory=Generation)
     id: UUID
     version: int = Field(ge=0)
@@ -262,6 +295,6 @@ class ChatInput(BaseModel):
     reconcile: Literal["ask", "model"] = "ask"
 
 
-class ConnectionCheck(BaseModel):
+class ConnectionCheck(BaseModel, extra="forbid"):
     connection: Connection | None = None
     generation: Generation
